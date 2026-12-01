@@ -24,7 +24,7 @@ import astropy.wcs as wcs
 from astropy.coordinates import SkyCoord
 from multiprocessing import Pool
 from functools import partial
-
+from scipy.interpolate import make_smoothing_spline
 
 def makelogdir():
     # Creates log director required by default by gbtpipe
@@ -199,7 +199,7 @@ def ZoneOfAvoidance(integrations, center=None,
     size : astropy.units
         Distance away from centre to be avoided in finding OFFs
     """
-    frame_name = integrations.data['RADESYS'][0].astype(np.str).strip().lower()
+    frame_name = integrations.data['RADESYS'][0].astype(str).strip().lower()
     coords = SkyCoord(integrations.data['CRVAL2'],
                       integrations.data['CRVAL3'],
                       unit=(u.deg, u.deg),
@@ -237,8 +237,8 @@ def SpatialMask(integrations, mask=None, wcs=None, off_frac=0.25, **kwargs):
     OffMask = np.ones(len(x), dtype=bool)
     # Masks show where the emission IS and OffMask wants
     # the points where the mask IS NOT.  Hence the ~
-    OffMask[inarr] = np.array(~mask[y[inarr].astype(np.int),
-                                    x[inarr].astype(np.int)], dtype=bool)
+    OffMask[inarr] = np.array(~mask[y[inarr].astype(int),
+                                    x[inarr].astype(int)], dtype=bool)
     if np.all(~OffMask):
         warnings.warn("No scans found that are outside mask.")
         warnings.warn("Using row ends")
@@ -250,7 +250,7 @@ def SpatialSpectralMask(integrations, mask=None, wcs=None,
                         off_frac=0.25, floatvalues=False, offpct=50,
                         **kwargs):
     scanshape = integrations.data['DATA'].shape # Nscans x Nchans
-    OffMask = np.array(scanshape, dtype=np.bool)
+    OffMask = np.array(scanshape, dtype=bool)
     freq = ((np.linspace(1, scanshape[1], scanshape[1])[np.newaxis, :]
             - integrations.data['CRPIX1'][:, np.newaxis])
             * integrations.data['CDELT1'][:, np.newaxis]
@@ -269,35 +269,36 @@ def SpatialSpectralMask(integrations, mask=None, wcs=None,
     z[badz] = 0
     # OffMask = True where OFF the galaxy)
     if floatvalues:
-        OffEmission = np.array(mask[z.astype(np.int),
-                                    y.astype(np.int),
-                                    x.astype(np.int)],
-                               dtype=np.float)
+        OffEmission = np.array(mask[z.astype(int),
+                                    y.astype(int),
+                                    x.astype(int)],
+                               dtype=float)
         OffMask = np.zeros_like(OffEmission, dtype=bool)
         EmScans = np.sum(OffEmission, axis=1)
         BetterScans = (EmScans <= np.percentile(EmScans, offpct))
         OffMask = (BetterScans[:, np.newaxis]
-                   * np.ones((1, OffEmission.shape[1]), dtype=np.bool))
+                   * np.ones((1, OffEmission.shape[1]), dtype=bool))
         # blank_chans = np.all(OffEmission == 0, axis=0)
         AllOn = np.all(~OffMask, axis=0)
     else:
-        OffMask = np.array(mask[z.astype(np.int),
-                                y.astype(np.int),
-                                x.astype(np.int)], dtype=np.bool)
+        OffMask = np.array(mask[z.astype(int),
+                                y.astype(int),
+                                x.astype(int)], dtype=bool)
         OffMask = ~OffMask
         AllOn = np.all(~OffMask, axis=0)
 
-        # mask[x.astype(np.int)[badx], y.astype(np.int)[bady]] = False
+        # mask[x.astype(int)[badx], y.astype(int)[bady]] = False
     if np.any(AllOn):
         warnings.warn("Some channels always on emission")
         OffMask[:, AllOn] = True
+    
     return(OffMask, 'SpatialSpectralMask')
 
 
 
 def NoMask(integrations, **kwargs):
     scanshape = integrations.data['DATA'].shape # Nscans x Nchans
-    OffMask = np.ones(scanshape, dtype=np.bool)
+    OffMask = np.ones(scanshape, dtype=bool)
     return(OffMask, 'NoMask')
 
 
@@ -310,7 +311,7 @@ def RowEnds(integrations, off_frac=0.25, **kwargs):
          Fraction of bandpass used to determine the off spectrum on either side.
     """
     nIntegrations = len(integrations.data)
-    OffMask = np.zeros(nIntegrations, dtype=np.bool)
+    OffMask = np.zeros(nIntegrations, dtype=bool)
     OffMask[0:int(off_frac*nIntegrations)] = True
     OffMask[-int(off_frac*nIntegrations):] = True
     return(OffMask, 'RowEnds')
@@ -320,7 +321,10 @@ def calscans(inputdir, start=82, stop=105, refscans=[80],
              outdir=None, log=None, loglevel='warning',
              OffSelector=RowEnds, OffType='linefit',
              verbose=True, suffix='', nProc=1,
-             opacity=True, varfrac=0.05,
+             opacity=True, varfrac=0.05, drop_last_scan=False,
+             varrat=None, 
+             smoothpca=False,
+             aggregated=False,
              **kwargs):
     """Main calibration routine
 
@@ -356,8 +360,22 @@ def calscans(inputdir, start=82, stop=105, refscans=[80],
     badfeeds : list of int 
          List of feeds to ignore in reduction.  THIS IS ZERO INDEXED
          BECAUSE SOFTWARE.  We love hardware people but they count funny.
+    drop_last_scan : bool
+         Drop the last scan of each row. Needed for some modes.  
+         Try with and without and see how it looks
+    varfrac : float (optional)
+         The fraction of variance to retain in dimensionality reduction. Default is 1e-4.
+    varrat : float or None (optional)
+         The ratio of variance between successive components to retain. 
+         If None, no specific ratio is enforced. Default is None and PCA will use varfrac.
+    smoothpca : bool
+         Whether to apply time smoothing for PCA components (Principal Component Analysis). 
+         Default is False.
+    aggregated : bool
+        If true use a single OFF reconstruction model for all rows in a scan. 
+        Otherwise, do one row at a time
     """
-
+    
     # Grab them files
     if os.path.isdir(inputdir):
         fitsfiles = glob.glob(inputdir + '/*fits')
@@ -502,18 +520,24 @@ def calscans(inputdir, start=82, stop=105, refscans=[80],
                                                  allfiles=allfiles,
                                                  opacity=opacity,
                                                  varfrac=varfrac,
+                                                 drop_last_scan=drop_last_scan,
                                                  tcal=tcal, **kwargs))
                     print('\n')
 
-
-                    if nProc > 1:
-                        with Pool(nProc) as pool:
-                            calonoffsets = pool.map(doOnOff, onoffsets)
+                    if aggregated:                        
+                        calonoffsets = doOnOffAggregated(onoffsets, OffType=OffType, 
+                                                        varfrac=varfrac, varrat=varrat, 
+                                                        smoothpca=smoothpca)
                     else:
-                        calonoffsets = []
-                        for i, onoff in enumerate(onoffsets):
-                            calonoffsets.append(doOnOff(onoff, OffType=OffType,
-                                                        varfrac=varfrac))
+                        if nProc > 1:
+                            with Pool(nProc) as pool:
+                                calonoffsets = pool.map(doOnOff, onoffsets)
+                        else:
+                            calonoffsets = []
+                            for i, onoff in enumerate(onoffsets):
+                                calonoffsets.append(doOnOff(onoff, OffType=OffType,
+                                                            varfrac=varfrac, varrat=varrat, 
+                                                            smoothpca=smoothpca))
 
                     for onoff in calonoffsets:
                         for ctr, rownum in enumerate(onoff['rows']):
@@ -533,16 +557,17 @@ def prepcal(thisscan, thisfeed=0, thispol=0,
             thiswin=0, pipe=None, row_list=None, log=None,
             weather=None, cal=None, OffSelector=None, vaneCounts=None,
             tcal=None, tsysStar=None, cl_params=None, allfiles=None,
-            command_options=None, OffType=None, opacity=True,
+            command_options=None, OffType=None, opacity=True, drop_last_scan=False,
             **kwargs):
                         
     rows = row_list.get(thisscan, thisfeed,thispol, thiswin)
     ext = rows['EXTENSION']
     rows = rows['ROW']
+    if drop_last_scan:
+        rows.pop()
     columns = tuple(pipe.infile[ext].get_colnames())
     integs = ConvenientIntegration(
         pipe.infile[ext][columns][rows], log=log)
-
     # Grab everything we need to get a Tsys measure
     timestamps = integs.data['DATE-OBS']
     elevation = np.median(integs.data['ELEVATIO'])
@@ -588,7 +613,7 @@ def prepcal(thisscan, thisfeed=0, thispol=0,
         OffType = 'median'
     if OffStrategy=='SpatialMask' and OffType=='median':
         OffType = 'linefit'
-
+    
     onoff = {'rows':rows,
              'integs':integs,
              'TAstar':ON,
@@ -596,15 +621,125 @@ def prepcal(thisscan, thisfeed=0, thispol=0,
              'ON':ON,
              'OffMask':OffMask,
              'tcal':tcal,
-             'vaneCounts':vaneCounts}
+             'vaneCounts':vaneCounts,
+             'mjd':mjds}
     
     return(onoff)
 
-def doOnOff(onoff, OffType='PCA', OffStrategy='RowEnds', varfrac=0.05):
+
+def residual(params, data=None, components=None, mean=None):
+    coeffs = []
+    for key in params.keys():
+        coeffs.append(params[key].value)
+    coeffs = np.array(coeffs)
+    pcavec = np.dot(coeffs, components) + mean
+    return data - pcavec
+
+
+def doOnOffAggregated(onoffset, OffType='PCA',
+                      varfrac=1e-4, varrat=None, smoothpca=False, blankend=True):
+    ONs = []
+    splits = []
+    ctr = 0
+    for onoff in onoffset:
+        ONs.append(onoff['ON'])
+        ctr += onoff['ON'].shape[0]
+        splits.append(ctr)
+    
+    ONs = [onoff['ON'] for onoff in onoffset]
+    OffMasks = [onoff['OffMask'] for onoff in onoffset]
+    vaneCounts = [onoff['vaneCounts'] for onoff in onoffset]
+    mjds = [onoff['mjd'] for onoff in onoffset]
+
+    ON = np.concatenate(ONs, axis=0)
+    OffMask = np.concatenate(OffMasks, axis=0)
+    mjds = np.concatenate(mjds, axis=0)
+
+    if OffMask.ndim == 2:
+        OffRows = np.all(OffMask, axis=1)
+    else:
+        OffRows = OffMask
+    if OffType == 'PCA':
+        # Use PCA to generate the components
+        from sklearn.decomposition import PCA
+        from lmfit import minimize, Parameters
+        ON = np.log(ON)
+        if blankend:
+            ON = ON[:, 1:-1]
+        ncomp = 20
+        ONselect = ON[np.where(OffMask)[0],:]
+        mjds_select = mjds[OffRows]
+        pcaobj = PCA(n_components=np.min([ncomp, ONselect.shape[0]-1]))
+        pcaobj.fit(ONselect)
+        coeffs = pcaobj.transform(ON)
+        coeffs_select = pcaobj.transform(ONselect)
+        MeanON = np.nanmean(ONselect, axis=0)
+        if varrat:
+            retain = np.sum(pcaobj.explained_variance_ratio_[0:-1] 
+                            / pcaobj.explained_variance_ratio_[1:] > varrat)
+        else:
+            retain = np.sum(pcaobj.explained_variance_ratio_ > varfrac)
+       
+        
+        if smoothpca:
+            coeffs_smooth = np.zeros_like(coeffs)
+            meantime = np.mean(mjds)
+            for component in range(retain):
+                smoothing_func = make_smoothing_spline(mjds_select - meantime, 
+                                                       coeffs_select[:,component], 
+                                                       lam=1e-15)
+                coeffs_smooth[:, component] = smoothing_func(mjds - meantime)
+            # import matplotlib.pyplot as plt
+            # fig, ax = plt.subplots(1, 1, dpi=300)
+            # fig.set_size_inches(10,8)
+            # import pdb; pdb.set_trace()                 
+            coeffs = coeffs_smooth
+
+        
+        AllOFF = (np.dot(coeffs[:, 0:retain],
+                  pcaobj.components_[0:retain, :])
+                  + MeanON)
+        AllOFF = np.exp(AllOFF)
+        # ON = np.exp(ON)
+        if blankend:
+            tmp = np.zeros((AllOFF.shape[0], AllOFF.shape[1]+2))
+            tmp[:,1:-1] = AllOFF
+            tmp[:,0] = 1
+            tmp[:, -1] = 1
+            AllOFF = tmp
+        OFFs = np.split(AllOFF, splits, axis=0)
+
+    for onoff, OFF in zip(onoffset, OFFs):
+        ON = onoff['ON']
+        onoff['OFF'] = OFF
+        onoff['TAstar'] = (onoff['tcal'] * (ON - OFF) / OFF)
+        medianOFF = np.nanmedian(OFF, axis=0)
+
+        # Now construct a scalar factor by taking
+        # median OFF power (over time) and compare to
+        # the mean vaneCounts over time.  Then take
+        # the median of this ratio and apply.
+
+        scalarOFFfactor = np.nanmedian(medianOFF /
+                                    (vaneCounts - medianOFF))
+        TA = (onoff['tcal'] * scalarOFFfactor
+            * (ON - OFF) / (OFF))
+        medianTA = np.nanmedian(TA, axis=1)
+        medianTA.shape = (1,) + medianTA.shape
+        medianTA = np.ones((ON.shape[1], 1)) * medianTA
+        TAstar = TA - medianTA.T
+        onoff['TAstar'] = TAstar
+    return(onoffset)
+
+
+def doOnOff(onoff, OffType='PCA',
+            varfrac=1e-2, varrat=None, smoothpca=False, blankend=True):
+    
     ON = onoff['ON']
     OffMask = onoff['OffMask']
     vaneCounts = onoff['vaneCounts']
-
+    mjds = onoff['mjd']
+    
     if OffType == 'median2d':
 
         # This builds a 2D median map of a data set then does a
@@ -656,26 +791,56 @@ def doOnOff(onoff, OffType='PCA', OffStrategy='RowEnds', varfrac=0.05):
     if OffType == 'PCA':
         # Use PCA to generate the components
         from sklearn.decomposition import PCA
-
-        ncomp = 10
-        if OffMask.ndim == 1:
-            ONselect = ON[np.where(OffMask)[0],:]
-        else:
-            ONselect = ON[np.where(OffMask[:,0])[0],:]
-        pcaobj = PCA(n_components=np.min([ncomp, ONselect.shape[0]-1]),
-                     svd_solver='full')
+        from lmfit import minimize, Parameters
+        ON = np.log(ON)
+        if blankend:
+            ON = ON[:, 1:-1]
+        ncomp = 20
+        ONselect = ON[np.where(OffMask)[0],:]
+        mjds_select = mjds[OffMask]
+        pcaobj = PCA(n_components=np.min([ncomp, ONselect.shape[0]-1]))
         pcaobj.fit(ONselect)
-        # pcaobj.fit(np.r_[ONselect,
-        #                  np.roll(ONselect, 1, axis=1),
-        #                  np.roll(ONselect, -1, axis=1)])
         
         coeffs = pcaobj.transform(ON)
-        MeanON = np.nanmean(ONselect,axis=0)
-        retain = np.sum(pcaobj.explained_variance_ratio_ > varfrac)
-        OFF = (np.dot(coeffs[:, 0:retain],
-                      pcaobj.components_[0:retain, :])
-               + MeanON)
+        coeffs_select = pcaobj.transform(ONselect)
+        MeanON = np.nanmean(ONselect, axis=0)
+        if varrat:
+            retain = np.sum(pcaobj.explained_variance_ratio_[0:-1] 
+                            / pcaobj.explained_variance_ratio_[1:] > varrat)
+        else:
+            retain = np.sum(pcaobj.explained_variance_ratio_ > varfrac)
+            
+        if smoothpca:
+            coeffs_smooth = np.zeros_like(coeffs)
+            meantime = np.mean(mjds)
+            for component in range(retain):
+                smoothing_func = make_smoothing_spline(mjds_select - meantime, 
+                                                       coeffs_select[:,component], 
+                                                       lam=1e-12)
+                coeffs_smooth[:, component] = smoothing_func(mjds - meantime)
+            coeffs = coeffs_smooth
+        
+        AllOFF = (np.dot(coeffs[:, 0:retain],
+                  pcaobj.components_[0:retain, :])
+                  + MeanON)
+        OFF = np.exp(AllOFF)
+        ON = np.exp(ON)
+        if blankend:
+            tmp = np.zeros((OFF.shape[0], OFF.shape[1]+2))
+            tmp[:,1:-1] = OFF
+            tmp[:,0] = 1
+            tmp[:, -1] = 1
+            OFF = tmp
+            tmp = np.zeros((ON.shape[0], ON.shape[1]+2))
+            tmp[:,1:-1] = ON
+            tmp[:, 0] = 1
+            tmp[:, -1] = 1
+            ON = tmp
+            
+        # OFFs = np.split(AllOFF, splits, axis=0)
+        
 
+        
     if OffType == 'median':
         # Model the off power as the median counts
         # across the whole bandpass. This assumes
